@@ -120,5 +120,6 @@ export default function ManageTagsModal({ tags, onClose, onTagUpdated, onTagDele
         </div>
       </div>
     </div>
+    </ModalPortal>
   );
 }

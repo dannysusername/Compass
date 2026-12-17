@@ -1,24 +1,24 @@
 {
-  "_useTaskMutations-Cl__uWaF.js": {
-    "file": "assets/useTaskMutations-Cl__uWaF.js",
+  "_useTaskMutations-DUcB3Y8V.js": {
+    "file": "assets/useTaskMutations-DUcB3Y8V.js",
     "name": "useTaskMutations"
   },
   "src/today/main.jsx": {
-    "file": "assets/today-CxHs_6PM.js",
+    "file": "assets/today-BirES_dZ.js",
     "name": "today",
     "src": "src/today/main.jsx",
     "isEntry": true,
     "imports": [
-      "_useTaskMutations-Cl__uWaF.js"
+      "_useTaskMutations-DUcB3Y8V.js"
     ]
   },
   "src/week/main.jsx": {
-    "file": "assets/week-CUR_joZa.js",
+    "file": "assets/week-DXuBz4CN.js",
     "name": "week",
     "src": "src/week/main.jsx",
     "isEntry": true,
     "imports": [
-      "_useTaskMutations-Cl__uWaF.js"
+      "_useTaskMutations-DUcB3Y8V.js"
     ]
   }
 }
