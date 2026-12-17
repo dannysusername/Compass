@@ -34,7 +34,11 @@
             <a href="/">Classes</a>
             <a href="/today">Today</a>
             <a href="/week">Week</a>
+            {% if request.session.get("guest") %}
+            <a href="/signup">Create account</a>
+            {% else %}
             <a href="/settings">Settings</a>
+            {% endif %}
         </nav>
         {% endif %}
         <div class="header-actions">
@@ -53,6 +57,12 @@
             {% endif %}
         </div>
     </header>
+    {% if request.session.get("guest") %}
+    <div class="guest-banner" role="status">
+        You're trying Compass as a guest. Your work is kept for 7 days.
+        <a href="/signup">Create a free account</a> to keep it and sync it to your calendar.
+    </div>
+    {% endif %}
     <main>
         {% block content %}{% endblock %}
     </main>

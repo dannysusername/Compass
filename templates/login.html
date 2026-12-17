@@ -29,4 +29,20 @@
     <p class="hint">No account yet? <a href="/signup">Sign up</a></p>
 </div>
 
+<div class="setup-card guest-try">
+    <h2>Just looking?</h2>
+    <p class="subtle">Try Compass without an account. Nothing to fill in, and you can keep everything later.</p>
+    {% if guest_limited %}
+        <p class="error-message">Too many guest sessions from this network right now. Please try again in a few minutes, or sign up.</p>
+    {% endif %}
+    <form method="post" action="/guest/start" class="guest-try-form">
+        <button type="submit">Try it with your syllabus</button>
+    </form>
+    <form method="post" action="/guest/start" class="guest-try-form">
+        <input type="hidden" name="sample" value="1">
+        <button type="submit" class="secondary">Look around with a sample class</button>
+    </form>
+    <p class="hint">Guest work is kept for 7 days.</p>
+</div>
+
 {% endblock %}

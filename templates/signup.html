@@ -4,7 +4,14 @@
 
 <div class="setup-card">
     <h1>Create your account</h1>
+    {% if from_guest %}
+    <p class="subtle">
+        {% if reason == 'parse' %}You've used your free guest syllabus parse. {% endif %}
+        Create a free account to keep the classes and tasks you added, get more syllabus parses, and sync everything to your calendar.
+    </p>
+    {% else %}
     <p class="subtle">Compass keeps your syllabi, tasks, and exam dates in one place.</p>
+    {% endif %}
 
     {% if error %}
         <p class="error-message">{{ error }}</p>

@@ -3758,3 +3758,21 @@ body:has(.test-layout) main {
     .test-layout { height: auto; }
     .test-pdf-pane { height: 60vh; }
 }
+
+
+/* Guest mode (specs/001-guest-mode) */
+.guest-banner {
+    margin: 0 auto;
+    max-width: 960px;
+    padding: 10px 16px;
+    border-radius: 8px;
+    background: #f4ecd8;
+    color: #4a3b12;
+    font-size: 0.95rem;
+}
+.guest-banner a { font-weight: 600; color: inherit; }
+html.dark .guest-banner { background: #3a3220; color: #f1e6c8; }
+.guest-try { margin-top: 20px; }
+.guest-try-form { margin: 8px 0; }
+.guest-try-form button { width: 100%; }
+.guest-try-form button.secondary { background: transparent; color: inherit; border: 1px solid currentColor; }
