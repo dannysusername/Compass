@@ -2248,7 +2248,13 @@ def admin_set_shared_parses(
 
 
 @app.get("/", response_class=HTMLResponse)
-def home(request: Request, user: User = Depends(require_login)):
+def home(request: Request):
+    user = current_user_optional(request)
+    if user is None:
+        # Signed out: say what Compass is before asking for anything
+        # (specs/002-landing-page). Signed-in users still get their classes.
+        request.session.pop("user_id", None)
+        return templates.TemplateResponse(request, "landing.html", {})
     tz = _user_tz(user)
     today_start = _today_local(tz)
     today_end = today_start + timedelta(days=1)
