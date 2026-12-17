@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Compass — every due date from your syllabus, on your calendar{% endblock %}
+{% block content %}
+
+<section class="landing">
+    <div class="landing-hero">
+        <h1>Drop in your syllabus. Get every due date on your calendar.</h1>
+        <p class="subtle">Compass reads your course syllabus, pulls out the exams, quizzes and assignments,
+            and lays them out in a Today list and a Week view you can sync to Apple or Google Calendar.</p>
+
+        <div class="landing-actions">
+            <form method="post" action="/guest/start">
+                <button type="submit">Try it with your syllabus</button>
+            </form>
+            <form method="post" action="/guest/start">
+                <input type="hidden" name="sample" value="1">
+                <button type="submit" class="secondary">Use a sample class</button>
+            </form>
+        </div>
+        <p class="hint">No account needed to try it. Already have one? <a href="/login">Log in</a></p>
+    </div>
+
+    <div class="landing-preview" aria-hidden="true">
+        <div class="landing-preview-head">BIO 101 · this week</div>
+        <ul>
+            <li><span class="pill exam">exam</span> Midterm exam <span class="when">Thu</span></li>
+            <li><span class="pill assignment">assignment</span> Lab 2 report <span class="when">Mon</span></li>
+            <li><span class="pill quiz">quiz</span> Quiz 2: metabolism <span class="when">Wed</span></li>
+            <li><span class="pill project">project</span> Project proposal <span class="when">Fri</span></li>
+        </ul>
+    </div>
+
+    <ol class="landing-steps">
+        <li><strong>Upload</strong> a PDF syllabus, or start from a sample class.</li>
+        <li><strong>Check</strong> the dates Compass found and add the ones you want.</li>
+        <li><strong>Sync</strong> them to your phone's calendar so nothing sneaks up on you.</li>
+    </ol>
+</section>
+
+{% endblock %}

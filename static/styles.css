@@ -3776,3 +3776,26 @@ html.dark .guest-banner { background: #3a3220; color: #f1e6c8; }
 .guest-try-form { margin: 8px 0; }
 .guest-try-form button { width: 100%; }
 .guest-try-form button.secondary { background: transparent; color: inherit; border: 1px solid currentColor; }
+
+/* Landing page (specs/002-landing-page) */
+.landing { max-width: 960px; margin: 24px auto; padding: 0 16px; display: grid; gap: 24px; }
+.landing-hero h1 { font-size: clamp(1.6rem, 5vw, 2.4rem); line-height: 1.2; margin-bottom: 12px; }
+.landing-actions { display: flex; flex-wrap: wrap; gap: 12px; margin: 20px 0 8px; }
+.landing-actions form { margin: 0; }
+.landing-actions button.secondary { background: transparent; color: inherit; border: 1px solid currentColor; }
+.landing-preview { border: 1px solid rgba(0,0,0,0.12); border-radius: 12px; padding: 16px; }
+html.dark .landing-preview { border-color: rgba(255,255,255,0.18); }
+.landing-preview-head { font-weight: 600; margin-bottom: 8px; }
+.landing-preview ul { list-style: none; padding: 0; margin: 0; }
+.landing-preview li { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+.landing-preview .when { margin-left: auto; opacity: 0.7; }
+.landing-preview .pill { font-size: 0.75rem; padding: 2px 8px; border-radius: 999px; color: #fff; }
+.landing-preview .pill.exam { background: #a04528; }
+.landing-preview .pill.assignment { background: #2c5f7c; }
+.landing-preview .pill.project { background: #7b3f61; }
+.landing-preview .pill.quiz { background: #5a7a3a; }
+.landing-steps { padding-left: 20px; display: grid; gap: 6px; }
+@media (min-width: 760px) {
+    .landing { grid-template-columns: 1.2fr 1fr; align-items: start; }
+    .landing-steps { grid-column: 1 / -1; }
+}
