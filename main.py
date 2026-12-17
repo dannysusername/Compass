@@ -597,6 +597,13 @@ class User(SQLModel, table=True):
     # legacy single-user behavior intact for accounts that haven't loaded
     # any page since the field was added.
     timezone: Optional[str] = Field(default=None)
+    # Guest mode (specs/001-guest-mode): a visitor can try Compass with no
+    # email or password. The row gets a placeholder email and a random
+    # password nobody knows; /signup converts the SAME row in place so every
+    # class and task stays. Guests left unconverted are deleted once
+    # guest_expires_at passes (lazy cleanup, no timer, so Neon can sleep).
+    is_guest: bool = Field(default=False)
+    guest_expires_at: Optional[datetime] = Field(default=None)
 
 
 class PasswordResetToken(SQLModel, table=True):
@@ -724,6 +731,8 @@ async def lifespan(app: FastAPI):
             _add_column_if_missing(conn, "user", "extension_token", "TEXT")
             _add_column_if_missing(conn, "user", "class_order_json", "TEXT")
             _add_column_if_missing(conn, "user", "timezone", "TEXT")
+            _add_column_if_missing(conn, "user", "is_guest", "INTEGER NOT NULL DEFAULT 0")
+            _add_column_if_missing(conn, "user", "guest_expires_at", "TIMESTAMP")
             _add_column_if_missing(conn, "task", "notes", "TEXT")
             _add_column_if_missing(conn, "task", "rrule", "TEXT")
             _add_column_if_missing(conn, "task", "is_all_day", "INTEGER NOT NULL DEFAULT 0")
@@ -845,6 +854,10 @@ async def lifespan(app: FastAPI):
         if touched:
             session.commit()
             log.info("backfilled updated_at on %s row(s)", touched)
+    try:
+        _purge_expired_guests(force=True)
+    except Exception as e:  # cleanup must never stop the app from booting
+        logging.getLogger("compass").warning("guest purge skipped: %s", e)
     yield
 
 
@@ -1016,6 +1029,158 @@ async def _redirect_to_login(request: Request, exc: NotAuthenticatedError):
     if "application/json" in accept:
         return JSONResponse({"error": "not_authenticated"}, status_code=401)
     return RedirectResponse("/login", status_code=303)
+
+
+# ---- Guest mode (specs/001-guest-mode) ----
+
+GUEST_PARSE_LIMIT = 1
+GUEST_TTL = timedelta(days=7)
+GUEST_EMAIL_DOMAIN = "guest.compass.invalid"
+try:
+    GUEST_DAILY_PARSE_CAP = max(0, int(os.environ.get("GUEST_DAILY_PARSE_CAP", "50")))
+except ValueError:
+    GUEST_DAILY_PARSE_CAP = 50
+_GUEST_START_SHORT = (timedelta(minutes=10), 1)   # 1 guest per IP per 10 min
+_GUEST_START_DAY = (timedelta(days=1), 3)         # and 3 per IP per day
+_guest_start_hits: dict = {}
+_guest_parses_today: dict = {"day": None, "count": 0}
+_last_guest_purge: dict = {"at": None}
+
+
+class GuestNeedsAccountError(Exception):
+    """Raised by require_account when a guest reaches a feature that needs
+    a real account (calendar feed, imports, attachments, settings)."""
+
+
+def require_account(user: User = Depends(require_login)) -> User:
+    if getattr(user, "is_guest", False):
+        raise GuestNeedsAccountError()
+    return user
+
+
+@app.exception_handler(GuestNeedsAccountError)
+async def _guest_needs_account(request: Request, exc: GuestNeedsAccountError):
+    accept = request.headers.get("accept", "")
+    if "application/json" in accept:
+        return JSONResponse({"error": "needs_account", "needs_account": True},
+                            status_code=403)
+    return RedirectResponse("/signup?from_guest=1", status_code=303)
+
+
+def _client_ip(request: Request) -> str:
+    """Heroku's router appends the real client address as the LAST entry of
+    X-Forwarded-For, so that hop can't be forged by the client."""
+    fwd = request.headers.get("x-forwarded-for", "")
+    if fwd.strip():
+        return fwd.split(",")[-1].strip()
+    return request.client.host if request.client else "?"
+
+
+def _guest_start_throttled(ip: str) -> bool:
+    now = datetime.now(timezone.utc)
+    hits = [t for t in _guest_start_hits.get(ip, []) if now - t < _GUEST_START_DAY[0]]
+    recent = [t for t in hits if now - t < _GUEST_START_SHORT[0]]
+    if len(recent) >= _GUEST_START_SHORT[1] or len(hits) >= _GUEST_START_DAY[1]:
+        _guest_start_hits[ip] = hits
+        return True
+    hits.append(now)
+    _guest_start_hits[ip] = hits
+    return False
+
+
+def _guest_parse_cap_reached() -> bool:
+    today = datetime.now(timezone.utc).date()
+    if _guest_parses_today["day"] != today:
+        _guest_parses_today["day"] = today
+        _guest_parses_today["count"] = 0
+    return _guest_parses_today["count"] >= GUEST_DAILY_PARSE_CAP
+
+
+def _count_guest_parse() -> None:
+    _guest_parse_cap_reached()  # rolls the day over if needed
+    _guest_parses_today["count"] += 1
+
+
+def _purge_expired_guests(force: bool = False) -> int:
+    """Delete guests whose time ran out, with everything they made. Runs at
+    startup and at most once an hour from /guest/start, never on a timer."""
+    now = datetime.now(timezone.utc)
+    last = _last_guest_purge["at"]
+    if not force and last is not None and now - last < timedelta(hours=1):
+        return 0
+    _last_guest_purge["at"] = now
+    from sqlalchemy import delete as sa_delete
+    files: list = []
+    with Session(engine) as session:
+        ids = [u.id for u in session.exec(
+            select(User).where(User.is_guest == True,  # noqa: E712
+                               User.guest_expires_at != None,  # noqa: E711
+                               User.guest_expires_at < now)).all()]
+        if not ids:
+            return 0
+        class_ids = [c.id for c in session.exec(
+            select(Class).where(Class.user_id.in_(ids))).all()]
+        task_ids = [t.id for t in session.exec(
+            select(Task).where(Task.user_id.in_(ids))).all()]
+        if task_ids:
+            files += [a.filename for a in session.exec(
+                select(TaskAttachment).where(TaskAttachment.task_id.in_(task_ids))).all()]
+            session.exec(sa_delete(TaskAlert).where(TaskAlert.task_id.in_(task_ids)))
+            session.exec(sa_delete(TaskAttachment).where(TaskAttachment.task_id.in_(task_ids)))
+            session.exec(sa_delete(Task).where(Task.id.in_(task_ids)))
+        if class_ids:
+            files += [x.filename for x in session.exec(
+                select(Syllabus).where(Syllabus.class_id.in_(class_ids))).all()]
+            files += [x.filename for x in session.exec(
+                select(Document).where(Document.class_id.in_(class_ids))).all()]
+            session.exec(sa_delete(Syllabus).where(Syllabus.class_id.in_(class_ids)))
+            session.exec(sa_delete(Document).where(Document.class_id.in_(class_ids)))
+            session.exec(sa_delete(CalendarEvent).where(CalendarEvent.class_id.in_(class_ids)))
+            session.exec(sa_delete(Class).where(Class.id.in_(class_ids)))
+        for model in (ImportedCalendar, Tag, Tombstone, DayItemPosition, PasswordResetToken):
+            session.exec(sa_delete(model).where(model.user_id.in_(ids)))
+        session.exec(sa_delete(User).where(User.id.in_(ids)))
+        session.commit()
+    for name in files:
+        try:
+            storage.delete(name)
+        except Exception:
+            pass
+    return len(ids)
+
+
+def _seed_sample_class(user_id: int) -> int:
+    """A ready-made class so a visitor with no syllabus handy can see what a
+    parsed syllabus looks like. No AI call."""
+    today = datetime.now(timezone.utc).replace(hour=16, minute=0, second=0, microsecond=0)
+    items = [
+        (1, "Lab 1 report: microscopy", "assignment"),
+        (2, "Quiz 1: cell structure", "quiz"),
+        (4, "Reading response 1", "assignment"),
+        (6, "Lab 2 report: enzymes", "assignment"),
+        (8, "Quiz 2: metabolism", "quiz"),
+        (11, "Midterm exam", "exam"),
+        (14, "Research project proposal", "project"),
+        (18, "Lab 3 report: genetics", "assignment"),
+        (21, "Quiz 3: inheritance", "quiz"),
+        (25, "Research project draft", "project"),
+        (30, "Last day to withdraw", "milestone"),
+        (35, "Final exam", "exam"),
+    ]
+    with Session(engine) as session:
+        cls = Class(user_id=user_id, code="BIO 101", name="Intro to Biology (sample)")
+        session.add(cls)
+        session.flush()
+        for pos, (days, title, kind) in enumerate(items):
+            _ensure_system_tag(session, user_id, kind)
+            session.add(CalendarEvent(
+                class_id=cls.id, class_code=cls.code, title=title,
+                starts_at=today + timedelta(days=days), kind=kind,
+                actionable=True,
+                added_to_calendar=True, position=pos,
+            ))
+        session.commit()
+        return cls.id
 
 
 def _is_admin(user: User) -> bool:
@@ -1426,11 +1591,54 @@ def process_syllabus(syllabus_id: int) -> None:
 
 # ---- Routes: Home & class CRUD ----
 
+@app.post("/guest/start")
+def guest_start(request: Request, sample: str = Form("")):
+    """Try Compass with no account (specs/001-guest-mode)."""
+    wants_json = "application/json" in request.headers.get("accept", "")
+    current = current_user_optional(request)
+    if current:
+        if wants_json:
+            return JSONResponse({"id": current.id, "is_guest": current.is_guest})
+        return RedirectResponse("/", status_code=303)
+    if _guest_start_throttled(_client_ip(request)):
+        if wants_json:
+            return JSONResponse({"error": "too_many_guests"}, status_code=429)
+        return RedirectResponse("/login?guest=limit", status_code=303)
+    try:
+        _purge_expired_guests()
+    except Exception as e:
+        logging.getLogger("compass").warning("guest purge skipped: %s", e)
+    with Session(engine) as session:
+        user = User(
+            email=f"guest-{secrets.token_hex(8)}@{GUEST_EMAIL_DOMAIN}",
+            password_hash=hash_password(secrets.token_urlsafe(24)),
+            is_guest=True,
+            guest_expires_at=datetime.now(timezone.utc) + GUEST_TTL,
+        )
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        uid = user.id
+    _seed_system_tags_for_user(uid)
+    if sample == "1":
+        _seed_sample_class(uid)
+    request.session["user_id"] = uid
+    request.session["guest"] = True
+    if wants_json:
+        return JSONResponse({"id": uid, "is_guest": True})
+    return RedirectResponse("/", status_code=303)
+
+
 @app.get("/signup", response_class=HTMLResponse)
 def signup_page(request: Request):
-    if request.session.get("user_id"):
+    current = current_user_optional(request)
+    if current and not current.is_guest:
         return RedirectResponse("/", status_code=303)
-    return templates.TemplateResponse(request, "signup.html", {"error": None, "email": ""})
+    return templates.TemplateResponse(request, "signup.html", {
+        "error": None, "email": "",
+        "from_guest": bool(current and current.is_guest),
+        "reason": request.query_params.get("reason", ""),
+    })
 
 
 @app.post("/signup")
@@ -1443,7 +1651,8 @@ def signup_submit(request: Request, email: str = Form(...), password: str = Form
             return JSONResponse({"error": msg}, status_code=400)
         return templates.TemplateResponse(
             request, "signup.html",
-            {"error": msg, "email": email},
+            {"error": msg, "email": email,
+             "from_guest": bool(request.session.get("guest"))},
             status_code=400,
         )
 
@@ -1453,15 +1662,29 @@ def signup_submit(request: Request, email: str = Form(...), password: str = Form
         return _err("Password must be at least 8 characters.")
     if len(password.encode("utf-8")) > MAX_PASSWORD_LENGTH:
         return _err(f"Password must be at most {MAX_PASSWORD_LENGTH} characters.")
+    if email.endswith("@" + GUEST_EMAIL_DOMAIN):
+        return _err("Please enter a valid email address.")
+    current = current_user_optional(request)
     with Session(engine) as session:
         existing = session.exec(select(User).where(User.email == email)).first()
         if existing:
             return _err("That email is already registered. Try logging in.")
-        user = User(email=email, password_hash=hash_password(password))
-        session.add(user)
+        guest = session.get(User, current.id) if (current and current.is_guest) else None
+        if guest is not None:
+            # Convert in place: same id, so every class and task stays.
+            guest.email = email
+            guest.password_hash = hash_password(password)
+            guest.is_guest = False
+            guest.guest_expires_at = None
+            session.add(guest)
+            user = guest
+        else:
+            user = User(email=email, password_hash=hash_password(password))
+            session.add(user)
         session.commit()
         session.refresh(user)
         request.session["user_id"] = user.id
+        request.session.pop("guest", None)
     _seed_system_tags_for_user(user.id)
     if wants_json:
         return JSONResponse({
@@ -1474,12 +1697,14 @@ def signup_submit(request: Request, email: str = Form(...), password: str = Form
 
 @app.get("/login", response_class=HTMLResponse)
 def login_page(request: Request):
-    if request.session.get("user_id"):
+    current = current_user_optional(request)
+    if current and not current.is_guest:
         return RedirectResponse("/", status_code=303)
     reset_done = request.query_params.get("reset") == "1"
     return templates.TemplateResponse(
         request, "login.html",
-        {"error": None, "email": "", "reset_done": reset_done})
+        {"error": None, "email": "", "reset_done": reset_done,
+         "guest_limited": request.query_params.get("guest") == "limit"})
 
 
 @app.post("/login")
@@ -1504,6 +1729,7 @@ def login_submit(request: Request, email: str = Form(...), password: str = Form(
             session.commit()
             session.refresh(user)
         request.session["user_id"] = user.id
+        request.session.pop("guest", None)
         ext_token = user.extension_token
         uid, uemail = user.id, user.email
     if wants_json:
@@ -1597,7 +1823,7 @@ def forgot_submit(request: Request, email: str = Form(...)):
         with Session(engine) as session:
             user = session.exec(
                 select(User).where(User.email == email)).first()
-            if user:
+            if user and not user.is_guest:
                 now = datetime.now(timezone.utc)
                 # newest-wins: invalidate prior live tokens
                 for old in session.exec(
@@ -1771,7 +1997,16 @@ def _parse_usage(user: User) -> dict:
     # the global switch is off. Uncapped accounts (own key / grant) are immune.
     shared_revoked = (not uncapped) and (blocked or not global_on)
     used = user.free_parses_used or 0
-    if uncapped:
+    guest = bool(getattr(user, "is_guest", False))
+    if guest:
+        # Guests never bring a key (Settings is account-only) and get one
+        # parse, also bounded by a global daily cap on the shared key.
+        own = granted = uncapped = False
+        shared_revoked = blocked or not global_on
+    if guest:
+        remaining = 0 if (shared_revoked or _guest_parse_cap_reached()) \
+            else max(0, GUEST_PARSE_LIMIT - used)
+    elif uncapped:
         remaining = None
     elif shared_revoked:
         remaining = 0
@@ -1785,7 +2020,8 @@ def _parse_usage(user: User) -> dict:
         "shared_revoked": shared_revoked,
         "server_key_available": bool(XAI_API_KEY),
         "free_parses_used": used,
-        "free_parse_limit": FREE_PARSE_LIMIT,
+        "free_parse_limit": GUEST_PARSE_LIMIT if guest else FREE_PARSE_LIMIT,
+        "is_guest": guest,
         # None == unlimited (own key or admin-granted); 0 when revoked.
         "free_parses_remaining": remaining,
     }
@@ -1812,7 +2048,7 @@ def settings_page(
     saved: int = 0,
     need_key: int = 0,
     limit: int = 0,
-    user: User = Depends(require_login),
+    user: User = Depends(require_account),
 ):
     return templates.TemplateResponse(request, "settings.html", {
         "user": user,
@@ -1853,7 +2089,7 @@ async def settings_set_timezone(request: Request, user: User = Depends(require_l
 
 
 @app.post("/settings/calendar/regenerate")
-def settings_regenerate_calendar_token(request: Request, user: User = Depends(require_login)):
+def settings_regenerate_calendar_token(request: Request, user: User = Depends(require_account)):
     """Rotate the iCal subscription token. Existing subscriptions break
     immediately — anyone holding the old URL gets 404. User must
     re-subscribe with the new URL."""
@@ -1875,7 +2111,7 @@ def settings_regenerate_calendar_token(request: Request, user: User = Depends(re
 def settings_save(
     request: Request,
     xai_api_key: str = Form(""),
-    user: User = Depends(require_login),
+    user: User = Depends(require_account),
 ):
     wants_json = "application/json" in request.headers.get("accept", "")
     key = xai_api_key.strip()
@@ -2702,6 +2938,12 @@ def _parse_gate_response(usage: dict, wants_json: bool):
     """Entitlement gate shared by syllabus upload + reparse. Returns a block
     response (JSON 400 / 303 to Settings) when the user can't parse, or None
     to proceed. Keep in lockstep with docs/SYLLABUS.md."""
+    if usage.get("is_guest") and (not usage["server_key_available"]
+                                  or (usage["free_parses_remaining"] or 0) <= 0):
+        if wants_json:
+            return JSONResponse({"error": "needs_account", "needs_account": True},
+                                status_code=403)
+        return RedirectResponse("/signup?from_guest=1&reason=parse", status_code=303)
     if usage["own_key"]:
         return None
     if not usage["server_key_available"]:
@@ -2727,6 +2969,8 @@ def _spend_parse_credit(user_id: int, usage: dict) -> None:
     stops a burst from slipping past the cap. See docs/SYLLABUS.md."""
     if usage["free_parses_remaining"] is None:
         return
+    if usage.get("is_guest"):
+        _count_guest_parse()
     with Session(engine) as session:
         u = session.get(User, user_id)
         u.free_parses_used = (u.free_parses_used or 0) + 1
@@ -3096,7 +3340,7 @@ async def import_calendar(
     color: str = Form(""),
     source_url: str = Form(""),
     file: Optional[UploadFile] = File(None),
-    user: User = Depends(require_login),
+    user: User = Depends(require_account),
 ):
     """Import an external calendar once, from a .ics file OR a fetched URL.
     Each VEVENT becomes a Task carrying imported_calendar_id (reusing the
@@ -4283,7 +4527,7 @@ def task_details_json(task_id: int, user: User = Depends(require_login)):
 async def upload_task_attachment(
     task_id: int,
     file: UploadFile = File(...),
-    user: User = Depends(require_login),
+    user: User = Depends(require_account),
 ):
     """Attach a file to a task. Stored through the storage abstraction so
     local dev (./uploads/) and prod (R2) work the same."""
@@ -4965,7 +5209,7 @@ async def upload_doc(
     request: Request,
     file: UploadFile = File(...),
     title: str = Form(""),
-    user: User = Depends(require_login),
+    user: User = Depends(require_account),
 ):
     content = await file.read()
     validate_upload(content)
@@ -5248,7 +5492,7 @@ _ICAL_NO_CACHE_HEADERS = {
 
 
 @app.get("/calendar.ics")
-def ical_feed(request: Request, user: User = Depends(require_login)):
+def ical_feed(request: Request, user: User = Depends(require_account)):
     return Response(
         content=_build_ical_for_user(user.id, request),
         media_type="text/calendar",
@@ -5263,7 +5507,7 @@ def ical_feed_by_token(token: str, request: Request):
     don't leak which tokens exist."""
     with Session(engine) as session:
         user = session.exec(select(User).where(User.calendar_token == token)).first()
-        if not user:
+        if not user or user.is_guest:
             raise HTTPException(404)
         return Response(
             content=_build_ical_for_user(user.id, request),
